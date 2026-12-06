@@ -107,22 +107,9 @@ Provider credentials are not meant to become a second Meo AI key store: account-
 
 ## Troubleshooting
 
-### “AgentService not connected”
+### Sign-in or provider connection fails
 
-Run:
-
-```sh
-python3 -m meo.runtime.main --self-check
-```
-
-For an installed build, also check the user service:
-
-```sh
-systemctl --user status meo-agent-service.service
-journalctl --user -u meo-agent-service.service -b
-```
-
-The native app only accepts a loopback AgentService origin for its local transport.
+Check your Meo Account session at `https://account.meoarch.org/` and service status at `https://meoarch.org/health`. On desktop, if the OAuth loopback port `43887` is busy, close any other Meo AI sign-in instance and retry.
 
 ### An image cannot be sent
 

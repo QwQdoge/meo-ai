@@ -2,7 +2,7 @@
 
 # Meo AI — reliability audit from real usage (2026-11-19)
 
-Supersedes the planning parts of [release-gap-audit-2026-10-18.md](release-gap-audit-2026-10-18.md),
+Tracks live reliability findings for the current `core-rs` / `desktop-rs` / Web WASM stack; see [repository-audit.md](repository-audit.md) and [implementation-backlog.md](implementation-backlog.md).
 which predates the unified Web client, the Rust Core and the current Meo API.
 
 ## Where the numbers come from
