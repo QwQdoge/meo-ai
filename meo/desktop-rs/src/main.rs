@@ -132,12 +132,12 @@ struct DesktopHooks {
 }
 
 /// Waits for the single browser redirect to the loopback callback.
-fn listen_for_callback(callbacks: std::sync::mpsc::Sender<String>) {
+fn listen_for_callback(callbacks: std::sync::mpsc::Sender<String>) -> bool {
     let listener = match TcpListener::bind(("127.0.0.1", cloud::DESKTOP_LOOPBACK_PORT)) {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!(%error, "sign-in callback port is busy");
-            return;
+            return false;
         }
     };
     std::thread::spawn(move || {
@@ -166,6 +166,7 @@ fn listen_for_callback(callbacks: std::sync::mpsc::Sender<String>) {
             break;
         }
     });
+    true
 }
 
 impl PlatformHooks for DesktopHooks {
@@ -194,7 +195,13 @@ impl PlatformHooks for DesktopHooks {
 
     fn open_url(&self, url: &str) {
         if let Some(callbacks) = self.callbacks.lock().unwrap().clone() {
-            listen_for_callback(callbacks);
+            if !listen_for_callback(callbacks) {
+                self.notify(
+                    "Meo AI",
+                    "Sign-in callback port 43887 is busy. Close any other Meo AI sign-in window and try again.",
+                );
+                return;
+            }
         }
         let mut open = if cfg!(target_os = "macos") {
             std::process::Command::new("open")

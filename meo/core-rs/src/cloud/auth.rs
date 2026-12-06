@@ -167,11 +167,11 @@ async fn token_request(
     form: &[(&str, &str)],
     fallback_refresh: Option<&str>,
 ) -> Result<Session, AuthError> {
-    let response = http
-        .post(format!("{}/v1/auth/oauth2/token", config.account_origin))
-        .form(form)
-        .send()
-        .await?;
+    let url = format!("{}/v1/auth/oauth2/token", config.account_origin);
+    let mut response = http.post(&url).form(form).send().await?;
+    if response.status().as_u16() == 503 {
+        response = http.post(&url).form(form).send().await?;
+    }
     let status = response.status().as_u16();
     let body: Value = response.json().await.unwrap_or(Value::Null);
     if !(200..300).contains(&status) {

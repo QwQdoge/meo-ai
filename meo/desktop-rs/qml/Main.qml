@@ -116,38 +116,14 @@ ApplicationWindow {
         }
     }
 
-    // Linux (KDE) and Windows: the menu bar inside the window.
-    Loader {
-        id: inWindowMenuBar
-        active: !window.nativeMenuBar
-        sourceComponent: Component {
-            MenuBar {
-                Menu {
-                    title: qsTr("&File")
-                    Action { text: qsTr("&New Chat"); shortcut: StandardKey.New; onTriggered: window.cmdNewChat() }
-                    MenuSeparator {}
-                    Action { text: qsTr("&Settings…"); shortcut: StandardKey.Preferences; onTriggered: window.cmdSettings() }
-                    MenuSeparator {}
-                    Action { text: qsTr("&Quit"); shortcut: StandardKey.Quit; onTriggered: Qt.quit() }
-                }
-                Menu {
-                    title: qsTr("&Edit")
-                    Action { text: qsTr("Cu&t"); shortcut: StandardKey.Cut; onTriggered: window.cmdEdit("cut") }
-                    Action { text: qsTr("&Copy"); shortcut: StandardKey.Copy; onTriggered: window.cmdEdit("copy") }
-                    Action { text: qsTr("&Paste"); shortcut: StandardKey.Paste; onTriggered: window.cmdEdit("paste") }
-                    Action { text: qsTr("Select &All"); shortcut: StandardKey.SelectAll; onTriggered: window.cmdEdit("selectAll") }
-                    MenuSeparator {}
-                    Action { text: qsTr("&Find Chats"); shortcut: StandardKey.Find; onTriggered: window.cmdFind() }
-                }
-                Menu {
-                    title: qsTr("&View")
-                    Action { text: qsTr("Toggle &Sidebar"); shortcut: "Ctrl+B"; onTriggered: window.cmdToggleSidebar() }
-                    Action { text: qsTr("&Full Screen"); shortcut: StandardKey.FullScreen; onTriggered: window.cmdFullScreen() }
-                }
-            }
-        }
-    }
-    menuBar: inWindowMenuBar.item
+    // Linux/Windows: MeoUI uses a clean headerless shell (no in-window File/Edit/View bar);
+    // keep the keyboard shortcuts active without rendering a MenuBar that collides with content.
+    Shortcut { enabled: !window.nativeMenuBar; sequence: StandardKey.New; onActivated: window.cmdNewChat() }
+    Shortcut { enabled: !window.nativeMenuBar; sequence: StandardKey.Preferences; onActivated: window.cmdSettings() }
+    Shortcut { enabled: !window.nativeMenuBar; sequence: StandardKey.Quit; onActivated: Qt.quit() }
+    Shortcut { enabled: !window.nativeMenuBar; sequence: StandardKey.Find; onActivated: window.cmdFind() }
+    Shortcut { enabled: !window.nativeMenuBar; sequence: "Ctrl+B"; onActivated: window.cmdToggleSidebar() }
+    Shortcut { enabled: !window.nativeMenuBar; sequence: StandardKey.FullScreen; onActivated: window.cmdFullScreen() }
 
     // Craft tokens. A hairline is one device pixel whatever the screen scale (0.5 logical px at 2x),
     // and motion has five lengths only; MeoTheme drops them all to zero for reduced motion.
