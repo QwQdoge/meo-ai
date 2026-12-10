@@ -3066,7 +3066,23 @@ ApplicationWindow {
                         input.text = window.drafts[chatId] || ""
                         input.forceActiveFocus()
                     }
-                    Component.onCompleted: input.forceActiveFocus()
+                    readonly property string prefillText: composer.prefill || ""
+                    onPrefillTextChanged: {
+                        if (prefillText.length > 0) {
+                            input.text = prefillText
+                            input.cursorPosition = input.text.length
+                            input.forceActiveFocus()
+                            if (composer.consumePrefillAction) window.act(composer.consumePrefillAction)
+                        }
+                    }
+                    Component.onCompleted: {
+                        if (prefillText.length > 0) {
+                            input.text = prefillText
+                            input.cursorPosition = input.text.length
+                            if (composer.consumePrefillAction) window.act(composer.consumePrefillAction)
+                        }
+                        input.forceActiveFocus()
+                    }
                     readonly property real lift: Math.max(0, chatColumn.height - height / 2 - 8 - chatColumn.height * 0.5)
                     transform: Translate {
                         y: composerBox.fresh ? -composerBox.lift : 0

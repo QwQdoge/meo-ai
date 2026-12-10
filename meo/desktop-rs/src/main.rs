@@ -25,6 +25,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
 };
 
+mod deeplink;
 mod fileurl;
 mod message_delta;
 mod updater;
@@ -283,10 +284,11 @@ fn main() {
         )
         .init();
 
-    let callback = env::args().find(|a| a.starts_with("meoai://"));
+    let intent = deeplink::LaunchIntent::from_args(&args);
+    let socket_message = intent.to_socket_message();
     let (callback_tx, callback_rx) = std::sync::mpsc::channel::<String>();
     #[cfg(unix)]
-    let listener = match claim_instance(callback.as_deref()) {
+    let listener = match claim_instance(&socket_message) {
         Some(listener) => listener,
         None => return,
     };
@@ -336,9 +338,9 @@ fn main() {
                 if stream.read_to_string(&mut message).is_err() {
                     continue;
                 }
-                if message.starts_with("meoai://auth/callback") {
+                if let Some(action) = deeplink::LaunchIntent::from_url(&message).into_action() {
                     let core = forwarded.clone();
-                    handle.spawn(async move { core.dispatch(Action::AuthCallback { url: message }).await });
+                    handle.spawn(async move { core.dispatch(action).await });
                 }
                 activator.lock().unwrap().invoke_method("activate");
             }
@@ -373,8 +375,8 @@ fn main() {
         }
         startup.dispatch(Action::SetLocale { locale: host_locale }).await;
         startup.dispatch(Action::Start).await;
-        if let Some(url) = callback {
-            startup.dispatch(Action::AuthCallback { url }).await;
+        if let Some(action) = intent.into_action() {
+            startup.dispatch(action).await;
         }
     });
 
@@ -398,10 +400,10 @@ fn main() {
 /// Hands this launch to the running instance and returns `None`, or claims the instance socket and
 /// returns the listener this process must serve.
 #[cfg(unix)]
-fn claim_instance(callback: Option<&str>) -> Option<UnixListener> {
+fn claim_instance(message: &str) -> Option<UnixListener> {
     let socket = socket_path();
     if let Ok(mut stream) = UnixStream::connect(&socket) {
-        let _ = stream.write_all(callback.unwrap_or("activate").as_bytes());
+        let _ = stream.write_all(message.as_bytes());
         return None;
     }
     let _ = std::fs::remove_file(&socket);

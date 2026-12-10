@@ -570,6 +570,16 @@ pub enum Action {
     /// Long-running: keeps this device in sync with the user's other devices.
     /// Hosts dispatch it once after `Start` as its own task; extra calls return at once.
     Realtime,
+    /// Open a fresh Chat or Work conversation with a pre-filled (or immediately sent) prompt.
+    Ask {
+        prompt: String,
+        #[serde(default)]
+        submit: bool,
+        #[serde(default)]
+        work: bool,
+    },
+    /// Clears the one-shot composer prefill once the client has placed it in the input box.
+    ConsumePrefill,
 }
 
 pub trait PlatformHooks: Send + Sync {
@@ -1053,6 +1063,8 @@ struct State {
     storage_info: Option<Value>,
     /// `GET /v1/service-connections` (Settings > Services & keys).
     services: Option<Value>,
+    /// `GET /v1/ai/cloud-capabilities` (whether `Run on -> Cloud` is enabled for this account).
+    cloud_capabilities: Option<Value>,
     /// Unsaved Services fields, keyed "service:field". A key leaves this map once it is saved.
     svc_form: HashMap<String, String>,
     /// Which service's form is open. Only one at a time, so the page is a list of rows by default
@@ -1183,6 +1195,10 @@ struct State {
     remote_hosts: Vec<RemoteHost>,
     active_remote_host_id: String,
     rh_form: Option<RemoteHostForm>,
+    /// One-shot text placed into the composer by `Action::Ask { submit: false, .. }`.
+    composer_prefill: Option<String>,
+    /// Queued `Action::Ask` received before `Start` / sign-in completed.
+    pending_ask: Option<(String, bool, bool)>,
 }
 
 #[derive(Clone)]
@@ -1383,6 +1399,7 @@ impl AppCore {
                 s.pending_files.clear();
                 s.new_chat_project = None;
                 s.active = None;
+                s.composer_prefill = None;
                 s.route = "chat".into();
             }),
             Action::NewTask => self.update(|s| {
@@ -1390,12 +1407,20 @@ impl AppCore {
                 s.pending_files.clear();
                 s.new_chat_project = None;
                 s.active = None;
+                s.composer_prefill = None;
                 s.route = "work".into();
+            }),
+            Action::Ask { prompt, submit, work } => self.ask(prompt, submit, work).await,
+            Action::ConsumePrefill => self.update(|s| {
+                s.composer_prefill = None;
             }),
             Action::MoveToWork { id } => self.set_work(id, true).await,
             Action::MoveToChat { id } => self.set_work(id, false).await,
             Action::SelectConversation { id } => self.select_conversation(id).await,
-            Action::Send { text } => self.send(text).await,
+            Action::Send { text } => {
+                self.state.lock().unwrap().composer_prefill = None;
+                self.send(text).await;
+            }
             Action::Stop => {
                 self.cancel.store(true, Ordering::SeqCst);
                 // An answer that would be finished in the background must not be: the user stopped it.
@@ -1976,6 +2001,10 @@ impl AppCore {
         });
         if signed_in {
             self.load_all().await;
+            let pending_ask = self.state.lock().unwrap().pending_ask.take();
+            if let Some((prompt, submit, work)) = pending_ask {
+                Box::pin(self.ask(prompt, submit, work)).await;
+            }
         }
     }
 
@@ -2014,6 +2043,10 @@ impl AppCore {
                     s.pending_auth = None;
                 });
                 self.load_all().await;
+                let pending_ask = self.state.lock().unwrap().pending_ask.take();
+                if let Some((prompt, submit, work)) = pending_ask {
+                    Box::pin(self.ask(prompt, submit, work)).await;
+                }
             }
             Err(e) => {
                 self.update(|s| {
@@ -2344,6 +2377,12 @@ impl AppCore {
         }
         if let Ok(settings) = settings {
             self.set_cloud_settings(settings);
+        }
+        if let Ok(caps) = self
+            .call(|api, t| async move { api.cloud_capabilities(&t).await })
+            .await
+        {
+            self.update(|s| s.cloud_capabilities = Some(caps));
         }
         // The sidebar's Projects tree needs the list on every page.
         self.update(|s| s.projects = Some(projects.map_err(|e| e.to_string())));
@@ -4061,6 +4100,41 @@ impl AppCore {
         }
     }
 
+    async fn ask(&self, prompt: String, submit: bool, work: bool) {
+        let trimmed = prompt.trim().to_owned();
+        if trimmed.is_empty() {
+            self.update(|s| {
+                s.files.clear();
+                s.pending_files.clear();
+                s.new_chat_project = None;
+                s.active = None;
+                s.composer_prefill = None;
+                s.open_project = None;
+                s.route = if work { "work" } else { "chat" }.into();
+            });
+            return;
+        }
+        let has_session = self.state.lock().unwrap().session.is_some();
+        if !has_session {
+            self.update(|s| {
+                s.pending_ask = Some((trimmed, submit, work));
+            });
+            return;
+        }
+        self.update(|s| {
+            s.files.clear();
+            s.pending_files.clear();
+            s.new_chat_project = None;
+            s.active = None;
+            s.open_project = None;
+            s.route = if work { "work" } else { "chat" }.into();
+            s.composer_prefill = if submit { None } else { Some(trimmed.clone()) };
+        });
+        if submit {
+            self.send(trimmed).await;
+        }
+    }
+
     async fn open_project(&self, id: String) {
         self.update(|s| {
             Self::note_mode(s);
@@ -5716,9 +5790,61 @@ impl AppCore {
 
     // ---- chat ----------------------------------------------------------
 
+    async fn cloud_dispatch(&self, text: String) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let (conversation_id, project_id, permission) = {
+            let s = self.state.lock().unwrap();
+            (s.active.clone(), project_of_view(&s), permission_value(&s))
+        };
+        let payload = json!({
+            "request": text,
+            "conversationId": conversation_id,
+            "projectId": project_id,
+            "permissionMode": match permission.as_str() {
+                "ask" => "ask",
+                "low" => "low",
+                _ => "smart",
+            },
+        });
+        match self
+            .call(|api, t| {
+                let payload = payload.clone();
+                async move { api.create_cloud_execution(&t, payload).await }
+            })
+            .await
+        {
+            Ok(res) => {
+                let id = res["execution"]["id"].as_str().unwrap_or_default();
+                let runner = res["execution"]["runnerKind"]
+                    .as_str()
+                    .unwrap_or("meo-core");
+                self.notice(
+                    "info",
+                    format!("Queued on Cloud ({runner}) · {id}. Progress syncs here."),
+                );
+            }
+            Err(e) => self.notice("error", service_error_text(&e)),
+        }
+    }
+
     async fn send(&self, text: String) {
         if self.slash_command(&text).await {
             return;
+        }
+        let run_on_cloud = {
+            let s = self.state.lock().unwrap();
+            matches!(s.route.as_str(), "work" | "chat")
+                && s.cloud_capabilities
+                    .as_ref()
+                    .and_then(|v| v["enabled"].as_bool())
+                    .unwrap_or(false)
+                && run_on_choice(&s).0 == "cloud"
+        };
+        if run_on_cloud {
+            return self.cloud_dispatch(text).await;
         }
         if let Some(device) = self.remote_target() {
             return self.remote_dispatch(device, text).await;
@@ -15656,6 +15782,8 @@ fn conversation_page(s: &State) -> Value {
             "paste": { "chars": PASTE_CHARS, "lines": PASTE_LINES, "name": PASTE_NAME, "action": "attach_text" },
             "attach": { "label": "Add files or photos", "action": "attach_text", "any": true, "extensions": ["txt", "md", "markdown", "csv", "json", "py", "rs", "js", "ts", "tsx", "jsx", "java", "kt", "c", "h", "cpp", "go", "sh", "toml", "yaml", "yml", "html", "css", "sql", "log", "png", "jpg", "jpeg", "webp", "gif"] },
             "placeholder": "Message Meo",
+            "prefill": s.composer_prefill,
+            "consumePrefillAction": { "type": "consume_prefill" },
             "commands": COMMANDS.iter().map(|(name, hint, about)| json!({ "name": name, "hint": hint, "label": about })).collect::<Vec<_>>(),
             "busy": busy,
             "sendAction": { "type": "send" },
@@ -15738,17 +15866,38 @@ fn run_on_choice(s: &State) -> (String, String) {
     (chosen, keys[0].clone())
 }
 
-/// "Run on": this device or another of the user's devices that can host Work (Chat and Work pages).
+/// "Run on": this device, Cloud (when enabled for the account), or another online device.
 fn run_on_control(s: &State) -> Option<Value> {
     if !matches!(s.route.as_str(), "work" | "chat") || !pref_bool(s, "remote.enabled", true) {
         return None;
     }
     let mut options = remote::run_on_options(&s.remote.devices);
-    if options.len() < 2 {
+    let cloud_caps = s.cloud_capabilities.as_ref();
+    let cloud_enabled = cloud_caps
+        .and_then(|v| v["enabled"].as_bool())
+        .unwrap_or(false);
+    if options.len() < 2 && !cloud_enabled {
         return None;
     }
-    // Where hosted runs will appear: shown, not selectable yet (see meo-api docs/paid-and-cloud-readiness.md).
-    options.push(json!({ "value": "cloud", "label": "Cloud (coming soon)", "disabled": true }));
+    if cloud_enabled {
+        let runner_kind = cloud_caps
+            .and_then(|v| v["runnerKind"].as_str())
+            .unwrap_or("meo-core");
+        let label = if runner_kind == "cloud_run_job" {
+            "Cloud (Google Cloud Run)"
+        } else {
+            "Cloud (meo-core)"
+        };
+        options.push(json!({ "value": "cloud", "label": label }));
+    } else {
+        let label = match cloud_caps.and_then(|v| v["reason"].as_str()) {
+            Some("cloud_execution_disabled") => "Cloud (paused)",
+            Some("plan_cloud_not_enabled") => "Cloud (not enabled)",
+            Some("cloud_monthly_cap_reached") | Some("cloud_daily_cap_reached") => "Cloud (cap reached)",
+            _ => "Cloud (coming soon)",
+        };
+        options.push(json!({ "value": "cloud", "label": label, "disabled": true }));
+    }
     // In a project, the devices that have a folder bound to it say so: that is where its files are.
     if let Some(env) = project_of_view(s).and_then(|id| s.project_env.get(&id)) {
         for option in options.iter_mut() {
@@ -20247,6 +20396,33 @@ mod tests {
         let labels: Vec<&str> = control["options"].as_array().unwrap().iter().filter_map(|o| o["label"].as_str()).collect();
         assert!(labels.contains(&"Studio PC (linux) · has this project's folder"), "{labels:?}");
         assert!(labels.contains(&"NAS (linux)"), "{labels:?}");
+    }
+
+    #[test]
+    fn run_on_enables_cloud_option_only_when_server_capabilities_allow_it() {
+        let c = signed_in_core();
+        c.update(|s| {
+            s.route = "work".into();
+            s.cloud_capabilities = Some(json!({ "enabled": true, "runnerKind": "meo_core_docker" }));
+        });
+        let enabled_control = run_on_control(&c.state.lock().unwrap()).unwrap();
+        let enabled_opts = enabled_control["options"].as_array().unwrap();
+        let cloud_opt = enabled_opts.iter().find(|o| o["value"] == "cloud").unwrap();
+        assert_eq!(cloud_opt["label"], "Cloud (meo-core)");
+        assert!(cloud_opt.get("disabled").is_none());
+
+        c.update(|s| {
+            s.remote.devices.insert(
+                "pc".into(),
+                remote::Device { id: "pc".into(), name: "PC".into(), platform: "linux", hosts: true },
+            );
+            s.cloud_capabilities = Some(json!({ "enabled": false, "reason": "cloud_execution_disabled" }));
+        });
+        let disabled_control = run_on_control(&c.state.lock().unwrap()).unwrap();
+        let disabled_opts = disabled_control["options"].as_array().unwrap();
+        let paused_opt = disabled_opts.iter().find(|o| o["value"] == "cloud").unwrap();
+        assert_eq!(paused_opt["label"], "Cloud (paused)");
+        assert_eq!(paused_opt["disabled"], true);
     }
 
     #[test]
