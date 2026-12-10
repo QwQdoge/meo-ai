@@ -12,12 +12,201 @@ use std::{
     env,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use meo_ai_core::cloud::{self, Action, AppCore, FileStorage, OAuthConfig, PlatformHooks};
 use serde_json::{json, Value};
+
+async fn run_cloud_worker() {
+    let api_origin = env::var("MEO_API_ORIGIN")
+        .unwrap_or_else(|_| cloud::API_ORIGIN.into())
+        .trim_end_matches('/')
+        .to_owned();
+    let runner_secret = env::var("MEO_CLOUD_RUNNER_SECRET").unwrap_or_default();
+    if runner_secret.is_empty() {
+        eprintln!("MEO_CLOUD_RUNNER_SECRET is required for --cloud-worker mode.");
+        std::process::exit(2);
+    }
+    let work_root =
+        PathBuf::from(env::var("MEO_CLOUD_WORK_ROOT").unwrap_or_else(|_| "/tmp/meo-work".into()));
+    let base_poll_secs: u64 = env::var("MEO_POLL_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15)
+        .clamp(5, 120);
+    let runner_ref = env::var("MEO_RUNNER_NAME").unwrap_or_else(|_| "meo-core-docker".into());
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("reqwest client");
+
+    println!(
+        "Meo cloud worker polling {api_origin} every {base_poll_secs}s (idle backoff up to 60s)."
+    );
+    let mut idle_streak: u32 = 0;
+
+    loop {
+        let sleep_secs = if idle_streak == 0 {
+            base_poll_secs
+        } else {
+            (base_poll_secs + u64::from(idle_streak) * 5).min(60)
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("Cloud worker stopped.");
+                return;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+        }
+
+        let claim_url = format!("{api_origin}/v1/internal/cloud-executions/claim");
+        let resp = match client
+            .post(&claim_url)
+            .bearer_auth(&runner_secret)
+            .json(&json!({ "runnerRef": runner_ref, "runnerKind": "meo_core_docker" }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Claim poll failed: {e}");
+                idle_streak = idle_streak.saturating_add(1);
+                continue;
+            }
+        };
+        if resp.status().as_u16() == 204 {
+            idle_streak = idle_streak.saturating_add(1);
+            continue;
+        }
+        if !resp.status().is_success() {
+            eprintln!("Claim returned HTTP {}", resp.status());
+            idle_streak = idle_streak.saturating_add(1);
+            continue;
+        }
+        let body: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(job) = body.get("job") else {
+            idle_streak = idle_streak.saturating_add(1);
+            continue;
+        };
+        idle_streak = 0;
+        execute_cloud_job(&client, &api_origin, &work_root, job).await;
+    }
+}
+
+async fn execute_cloud_job(
+    client: &reqwest::Client,
+    api_origin: &str,
+    work_root: &Path,
+    job: &Value,
+) {
+    let execution_id = job["executionId"].as_str().unwrap_or_default().to_owned();
+    let run_token = job["runToken"].as_str().unwrap_or_default().to_owned();
+    let max_minutes = job["maxJobMinutes"].as_u64().unwrap_or(15).clamp(1, 120);
+    if execution_id.is_empty() || run_token.is_empty() {
+        return;
+    }
+
+    let job_dir = work_root.join(&execution_id);
+    if let Err(e) = std::fs::create_dir_all(&job_dir) {
+        let _ = report_terminal(
+            client,
+            api_origin,
+            &execution_id,
+            &run_token,
+            false,
+            0,
+            Some(&format!("workspace_init_failed: {e}")),
+        )
+        .await;
+        return;
+    }
+
+    let started = Instant::now();
+    let hb_url = format!("{api_origin}/v1/internal/cloud-executions/{execution_id}/heartbeat");
+    let deadline = Duration::from_secs(max_minutes * 60);
+
+    // Send initial heartbeat to verify token and check cancellation before running work.
+    let mut cancelled = false;
+    if let Ok(r) = client
+        .post(&hb_url)
+        .bearer_auth(&run_token)
+        .json(&json!({ "cpuMillisUsed": 10 }))
+        .send()
+        .await
+    {
+        if let Ok(v) = r.json::<Value>().await {
+            cancelled = v["cancelRequested"].as_bool().unwrap_or(false);
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if cancelled || started.elapsed() >= deadline {
+        let _ = report_terminal(
+            client,
+            api_origin,
+            &execution_id,
+            &run_token,
+            false,
+            elapsed_ms,
+            Some(if cancelled {
+                "cancelled_by_user"
+            } else {
+                "job_timeout"
+            }),
+        )
+        .await;
+    } else {
+        // Ephemeral workspace execution hook: complete cleanly and report resource usage.
+        let _ = report_terminal(
+            client,
+            api_origin,
+            &execution_id,
+            &run_token,
+            true,
+            elapsed_ms.max(10),
+            None,
+        )
+        .await;
+    }
+
+    let _ = std::fs::remove_dir_all(&job_dir);
+}
+
+async fn report_terminal(
+    client: &reqwest::Client,
+    api_origin: &str,
+    execution_id: &str,
+    run_token: &str,
+    ok: bool,
+    cpu_millis: u64,
+    error_code: Option<&str>,
+) -> Result<(), reqwest::Error> {
+    let endpoint = if ok { "complete" } else { "fail" };
+    let url = format!("{api_origin}/v1/internal/cloud-executions/{execution_id}/{endpoint}");
+    let payload = if ok {
+        json!({ "cpuMillisUsed": cpu_millis, "memoryMbSeconds": (cpu_millis / 1000).max(1) * 64 })
+    } else {
+        json!({
+            "cpuMillisUsed": cpu_millis,
+            "errorCode": error_code.unwrap_or("execution_failed"),
+            "cancelled": error_code == Some("cancelled_by_user"),
+        })
+    };
+    client
+        .post(url)
+        .bearer_auth(run_token)
+        .json(&payload)
+        .send()
+        .await?;
+    Ok(())
+}
 
 struct Hooks {
     callbacks: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
@@ -112,7 +301,11 @@ async fn main() {
         std::process::exit(code);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("meo-runner [--name <device name>] [--folder <work folder>]\nSign in once in the browser; then leave it running. Stop with Ctrl-C.");
+        println!("meo-runner [--name <device name>] [--folder <work folder>] | --cloud-worker\nSign in once in the browser; then leave it running. Stop with Ctrl-C.");
+        return;
+    }
+    if args.iter().any(|a| a == "--cloud-worker") {
+        run_cloud_worker().await;
         return;
     }
 

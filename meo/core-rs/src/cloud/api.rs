@@ -1264,6 +1264,36 @@ impl MeoApi {
             .await?;
         Ok(body["settings"].clone())
     }
+
+    pub async fn cloud_capabilities(&self, token: &str) -> Result<Value, ApiError> {
+        self.request(token, Method::GET, "/v1/ai/cloud-capabilities", None)
+            .await
+    }
+
+    pub async fn create_cloud_execution(&self, token: &str, body: Value) -> Result<Value, ApiError> {
+        self.request(token, Method::POST, "/v1/ai/cloud-executions", Some(body))
+            .await
+    }
+
+    pub async fn get_cloud_execution(&self, token: &str, id: &str) -> Result<Value, ApiError> {
+        self.request(
+            token,
+            Method::GET,
+            &format!("/v1/ai/cloud-executions/{id}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn cancel_cloud_execution(&self, token: &str, id: &str) -> Result<Value, ApiError> {
+        self.request(
+            token,
+            Method::POST,
+            &format!("/v1/ai/cloud-executions/{id}/cancel"),
+            Some(json!({})),
+        )
+        .await
+    }
 }
 
 fn error_code(body: &Value) -> String {
