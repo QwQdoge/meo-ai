@@ -13,6 +13,9 @@ RestartSec=2
 # future typed System AI Router/capability policy rather than gaining authority
 # through this process.
 NoNewPrivileges=yes
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=128M
 
 [Install]
 WantedBy=default.target
